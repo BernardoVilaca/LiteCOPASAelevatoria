@@ -1,3 +1,4 @@
+#include <Wire.h>
 // Inclusão de bibliotecas ******************************************
 #include <SPI.h>                
 #include <Adafruit_ADS1X15.h>
@@ -90,22 +91,88 @@ float lerTemperaturaFiltrada() {
 }
 
 /***************************************************************************************************************/
-void clearI2C(int sda, int scl) {
-  pinMode(sda, INPUT_PULLUP);
-  pinMode(scl, OUTPUT);
-  
-  for (int i = 0; i < 10; i++) {
-    digitalWrite(scl, LOW);
-    waitingTime(1);
-    digitalWrite(scl, HIGH);
-    waitingTime(1);
+constexpr int SDA_PRINCIPAL = 21;
+constexpr int SCL_PRINCIPAL = 22;
+constexpr uint32_t CLOCK_I2C_PRINCIPAL = 100000;
+constexpr uint16_t TIMEOUT_I2C_PRINCIPAL = 150;
+constexpr uint8_t COLETAS_POR_CLEAR = 3;
+
+bool aguardarSclAlto(int scl) {
+  const uint32_t inicio = micros();
+  while (digitalRead(scl) == LOW) {
+    if (micros() - inicio >= 1000) {
+      return false;
+    }
+    delayMicroseconds(1);
   }
-  pinMode(sda, OUTPUT);
-  digitalWrite(sda, LOW);
-  waitingTime(1);
-  digitalWrite(scl, HIGH);
-  waitingTime(1);
+  return true;
+}
+
+bool clearI2C(int sda, int scl) {
+  pinMode(sda, OUTPUT_OPEN_DRAIN | PULLUP);
+  pinMode(scl, OUTPUT_OPEN_DRAIN | PULLUP);
   digitalWrite(sda, HIGH);
+  digitalWrite(scl, HIGH);
+  if (!aguardarSclAlto(scl)) {
+    return false;
+  }
+
+  // Gera nove pulsos mesmo se o barramento já estiver livre.
+  for (int pulso = 0; pulso < 9; ++pulso) {
+    digitalWrite(scl, LOW);
+    delayMicroseconds(5);
+    digitalWrite(scl, HIGH);
+    if (!aguardarSclAlto(scl)) {
+      return false;
+    }
+    delayMicroseconds(5);
+  }
+
+  // STOP: solta SDA depois que SCL sobe.
+  digitalWrite(scl, LOW);
+  digitalWrite(sda, LOW);
+  delayMicroseconds(5);
+  digitalWrite(scl, HIGH);
+  const bool clockLivre = aguardarSclAlto(scl);
+  delayMicroseconds(5);
+  digitalWrite(sda, HIGH);
+  delayMicroseconds(5);
+  return clockLivre && digitalRead(sda) == HIGH;
+}
+
+bool iniciarI2CPrincipal() {
+  if (!Wire.begin(SDA_PRINCIPAL, SCL_PRINCIPAL, CLOCK_I2C_PRINCIPAL)) {
+    return false;
+  }
+  Wire.setTimeOut(TIMEOUT_I2C_PRINCIPAL);
+  return true;
+}
+
+bool prepararI2CAntesDaColeta() {
+  static uint8_t coletasDesdeClear = 0;
+  static bool driverLiberado = false;
+
+  if (coletasDesdeClear == COLETAS_POR_CLEAR) {
+    if (!driverLiberado && !Wire.end()) {
+      Serial.println("[I2C] Nao foi possivel encerrar Wire para o clear.");
+      return false;
+    }
+
+    driverLiberado = true;
+    const bool linhasLivres = clearI2C(SDA_PRINCIPAL, SCL_PRINCIPAL);
+    if (!iniciarI2CPrincipal()) {
+      Serial.println("[I2C] Nao foi possivel restaurar Wire apos o clear.");
+      return false;
+    }
+
+    Serial.println(linhasLivres ? "[I2C] Clear periodico OK."
+                                : "[I2C] Clear periodico: linha presa.");
+    driverLiberado = false;
+    coletasDesdeClear = 0;
+  }
+
+  ++coletasDesdeClear;
+  return true;
 }
 
 /***************************************************************************************************************/
@@ -132,6 +199,10 @@ void collectSensorSamples(Adafruit_ADXL345_Unified &accel, AmostraAcelerometro *
 /******************************************************************************************************************/
 void processarLeituraEnvio() 
 {
+  if (!prepararI2CAntesDaColeta()) {
+    return;
+  }
+
   Backup_AtualizarCiclo();
   // ----------------------------------
   esp_task_wdt_reset(); 
@@ -163,7 +234,7 @@ void processarLeituraEnvio()
 
   // Restaura o barramento principal para as próximas rotinas
   Wire.end(); 
-  Wire.begin(21, 22);
+  iniciarI2CPrincipal();
 
   // Obtém medidas do SIFE (Atualizado Unified Namespace)
   JsonSife = getEnergiaSife(loadvoltage2, loadvoltage1, realCurrent1, SoC, fonte, erro_ina1, erro_ina2, "tempo_real");
@@ -265,12 +336,10 @@ void setup()
 {
   Serial.begin(BAUD_RATE);
 
-  clearI2C(21, 22); 
+  clearI2C(SDA_PRINCIPAL, SCL_PRINCIPAL);
   clearI2C(25, 26); 
 
-  Wire.begin(21, 22); 
-  Wire.setClock(100000); 
-  Wire.setTimeOut(150); 
+  iniciarI2CPrincipal();
 
   accel1.begin(0x53);
   accel2.begin(0x1D);
@@ -288,7 +357,7 @@ void setup()
   }
 
   Wire.end();
-  Wire.begin(21, 22);
+  iniciarI2CPrincipal();
   delay(100);
   rtc_gpio_hold_dis(GPIO_NUM_14);
   rtc_gpio_hold_dis((gpio_num_t)MODEM_SLEEP);
